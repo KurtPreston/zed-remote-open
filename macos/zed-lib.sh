@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-# Shared helpers, sourced by the handler, the tunnel, the installer and the
+# Shared helpers, sourced by the handler, the installer and the
 # doctor. Logging, the URL allowlist, Zed CLI discovery, and the paths the state
 # file and workspace database live at.
 #
@@ -59,7 +59,7 @@ save_remote_host() {
 ZED_URL_PATTERN='^ssh://[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9 ._+@~%/-]*(:[0-9]{1,9}(:[0-9]{1,9})?)?$'
 
 # --- logging ----------------------------------------------------------------
-# The handler and tunnel each point their own stdout at a log file before calling
+# The handler points its stdout at a log file before calling
 # this, so a bare printf is all it takes; see the comment in the handler on why
 # the redirect happens there rather than in the plist.
 zed_log() {
@@ -120,29 +120,19 @@ resolve_zed_cli() {
     return 1
 }
 
-resolve_ssh() {
-    # resolve_ssh [explicit]; prefer the inbox client over PATH, matching the
-    # installer's reasoning that a shim on PATH may not reach the same ~/.ssh.
-    local explicit=${1:-}
-    if [[ -n $explicit ]]; then
-        if [[ ! -x $explicit ]]; then
-            zed_log FATAL "ssh '$explicit' does not exist or is not executable" >&2
+remove_zed_forward() {
+    local forwards
+    if ! command -v tunneld >/dev/null 2>&1; then
+        if [[ -f ${XDG_CONFIG_HOME:-$HOME/.config}/tunneld/forwards.d/zed-remote-open.json ]]; then
+            echo "Install tunneld to remove the existing zed-remote-open forward." >&2
             return 1
         fi
-        printf '%s\n' "$explicit"
         return 0
     fi
-    if [[ -x /usr/bin/ssh ]]; then
-        printf '%s\n' /usr/bin/ssh
-        return 0
+    forwards=$(tunneld list) || return 1
+    if printf '%s\n' "$forwards" | grep -q '^zed-remote-open[[:space:]]'; then
+        tunneld remove zed-remote-open || return 1
     fi
-    local onpath
-    onpath=$(command -v ssh 2>/dev/null || true)
-    if [[ -n $onpath ]]; then
-        printf '%s\n' "$onpath"
-        return 0
-    fi
-    return 1
 }
 
 # --- url helpers ------------------------------------------------------------
@@ -193,41 +183,4 @@ zed_url_for_cli() {
     else
         printf '%s' "${url%/}"
     fi
-}
-
-# --- stale forward cleanup --------------------------------------------------
-# Pipes clear-stale-forwards to the dev box over ssh. The script lives in this
-# checkout under remote/bin/; the tunnel supervisor calls it when a run of
-# "remote port forwarding failed" errors suggests a session abandoned by sleep.
-clear_stale_remote_forwards() {
-    # clear_stale_remote_forwards SSH_BIN REMOTE_HOST CLEANUP_SCRIPT CONNECT_TIMEOUT
-    local ssh_bin=$1 remote_host=$2 cleanup_script=$3 connect_timeout=$4
-    local output rc=0
-
-    if [[ ! -f $cleanup_script ]]; then
-        zed_log WARN "cleanup script missing at $cleanup_script"
-        return 1
-    fi
-
-    # '--' ends bash's own option parsing so '--quiet' reaches the piped script as
-    # $1 rather than being read as a bash long option ('bash: --: invalid option').
-    output=$("$ssh_bin" -o BatchMode=yes -o "ConnectTimeout=$connect_timeout" -T "$remote_host" \
-        'bash -s -- --quiet' <"$cleanup_script" 2>&1) || rc=$?
-
-    if [[ $rc -ne 0 ]]; then
-        zed_log WARN "could not run cleanup on '$remote_host' -- $output"
-        return "$rc"
-    fi
-
-    if [[ $output =~ cleared=([0-9]+) ]]; then
-        if [[ ${BASH_REMATCH[1]} -gt 0 ]]; then
-            zed_log INFO "cleared ${BASH_REMATCH[1]} abandoned session(s) on '$remote_host'"
-        else
-            zed_log WARN "no abandoned sessions found on '$remote_host' to clear"
-        fi
-    else
-        zed_log WARN "unexpected cleanup output from '$remote_host' -- $output"
-    fi
-
-    return 0
 }

@@ -1,16 +1,9 @@
 #!/usr/bin/env bash
 
-# Installs the Zed remote-open listener and its reverse tunnel as launchd agents.
-#
-# The listener is socket-activated: launchd binds 127.0.0.1:<port> and spawns the
-# handler once per connection, so the port is bound from load onward whether or
-# not Zed is running -- the property the Windows install gets from a watchdog
-# Scheduled Task. The tunnel is a plain agent whose own loop supervises the ssh.
-#
-# The plists point at the scripts in this checkout rather than copying them, so a
-# `git pull` here updates the install; leave the checkout where it is. Only the
-# Zed CLI and ssh paths are resolved now and baked into the plist, because a
-# launchd agent starts with a minimal PATH.
+# Install the socket-activated listener and register a reverse forward with
+# tunneld. Keep this checkout in place: launchd runs the handler from here.
+# Use --no-tunnel to manage forwarding yourself. --no-start only stages
+# the listener plist and does not register or remove any forward.
 #
 #   ./install-zed-listener.sh --remote-host devbox
 #   ./install-zed-listener.sh
@@ -28,7 +21,6 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 port=$ZED_OPEN_PORT
 remote_host=""
 zed_bin=""
-ssh_bin=""
 no_tunnel=false
 no_start=false
 uninstall=false
@@ -40,11 +32,9 @@ listener_plist="$agents_dir/$listener_label.plist"
 tunnel_plist="$agents_dir/$tunnel_label.plist"
 
 listener_log="$ZED_LISTENER_LOG_DIR/zed-listener.log"
-tunnel_log="$ZED_LISTENER_LOG_DIR/zed-tunnel.log"
 launchd_out="$ZED_LISTENER_LOG_DIR/launchd.out.log"
 
 handler_script="$here/zed-remote-open-listener"
-tunnel_script="$here/zed-remote-open-tunnel"
 
 domain="gui/$(id -u)"
 
@@ -57,12 +47,11 @@ while [[ $# -gt 0 ]]; do
         --port) port=$2; shift 2 ;;
         --remote-host) remote_host=$2; shift 2 ;;
         --zed-bin) zed_bin=$2; shift 2 ;;
-        --ssh-bin) ssh_bin=$2; shift 2 ;;
         --no-tunnel) no_tunnel=true; shift ;;
         --no-start) no_start=true; shift ;;
         --uninstall) uninstall=true; shift ;;
         -h|--help)
-            sed -n '3,20p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '3,13p' "$0" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *) echo "install-zed-listener: unknown option '$1'" >&2; exit 2 ;;
@@ -80,12 +69,14 @@ bootout() {
         launchctl print "$domain/$1" >/dev/null 2>&1 || return 0
         sleep 0.2
     done
+    return 1
 }
 
 if [[ $uninstall == true ]]; then
     step "uninstalling"
-    bootout "$listener_label"
-    bootout "$tunnel_label"
+    remove_zed_forward || exit 1
+    bootout "$listener_label" || exit 1
+    bootout "$tunnel_label" || exit 1
     for p in "$listener_plist" "$tunnel_plist"; do
         if [[ -f $p ]]; then
             rm -f "$p"
@@ -118,23 +109,15 @@ if ! zed_bin=$(resolve_zed_cli "$zed_bin"); then
     exit 1
 fi
 detail "zed cli : $zed_bin"
-if [[ $no_tunnel == false ]]; then
-    if ! ssh_bin=$(resolve_ssh "$ssh_bin"); then
-        echo "install-zed-listener: could not locate ssh; pass --ssh-bin" >&2
-        exit 1
-    fi
-    detail "ssh     : $ssh_bin"
+if [[ $no_tunnel == false && $no_start == false ]] && ! command -v tunneld >/dev/null 2>&1; then
+    echo "Install https://github.com/KurtPreston/tunneld or use --no-tunnel." >&2
+    exit 1
 fi
 
-for f in "$handler_script" "$tunnel_script" "$here/zed-lib.sh" "$here/zed-placement.sh"; do
+for f in "$handler_script" "$here/zed-lib.sh" "$here/zed-placement.sh"; do
     [[ -f $f ]] || { echo "install-zed-listener: missing $f" >&2; exit 1; }
 done
-# launchd runs both scripts directly rather than through /bin/bash, so macOS
-# Login Items lists each agent by its script's name instead of as "bash".
-chmod +x "$handler_script" "$tunnel_script" 2>/dev/null || true
-for f in "$handler_script" "$tunnel_script"; do
-    [[ -x $f ]] || { echo "install-zed-listener: $f is not executable" >&2; exit 1; }
-done
+[[ -x $handler_script ]] || chmod +x "$handler_script" || exit 1
 
 mkdir -p "$agents_dir" "$ZED_LISTENER_LOG_DIR" "$ZED_LISTENER_STATE_DIR"
 
@@ -199,58 +182,10 @@ cat >"$listener_plist" <<PLIST
 PLIST
 detail "wrote $listener_plist"
 
-if [[ $no_tunnel == false ]]; then
-    step "writing $tunnel_plist"
-    # RunAtLoad plus KeepAlive: the script's own loop does the real supervision,
-    # and KeepAlive is the backstop for the script itself dying. ThrottleInterval
-    # 10 so a script that exits immediately does not spin.
-    cat >"$tunnel_plist" <<PLIST
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>$tunnel_label</string>
-    <key>ProgramArguments</key>
-    <array>
-        <string>$(xml_escape "$tunnel_script")</string>
-        <string>--remote-host</string>
-        <string>$(xml_escape "$remote_host")</string>
-        <string>--port</string>
-        <string>$port</string>
-        <string>--ssh-bin</string>
-        <string>$(xml_escape "$ssh_bin")</string>
-        <string>--log</string>
-        <string>$(xml_escape "$tunnel_log")</string>
-    </array>
-    <key>RunAtLoad</key>
-    <true/>
-    <key>KeepAlive</key>
-    <true/>
-    <key>ThrottleInterval</key>
-    <integer>10</integer>
-    <key>ProcessType</key>
-    <string>Background</string>
-    <key>StandardErrorPath</key>
-    <string>$(xml_escape "$launchd_out")</string>
-</dict>
-</plist>
-PLIST
-    detail "wrote $tunnel_plist"
-    if save_remote_host "$remote_host"; then
-        detail "saved remote host to $ZED_ENV_FILE"
-    else
-        warn "could not save remote host to $ZED_ENV_FILE"
-    fi
-else
-    bootout "$tunnel_label"
-    rm -f "$tunnel_plist"
-fi
-
 if [[ $no_start == true ]]; then
     echo
     echo "Installed (not started; --no-start was given)."
-    echo "  load with: launchctl bootstrap $domain <plist>"
+    echo "  rerun without --no-start to activate the installation"
     exit 0
 fi
 
@@ -265,32 +200,25 @@ wait_for_port() {
     return 1
 }
 
-wait_for_tunnel() {
-    # ExitOnForwardFailure kills a losing claimant within a second or two, so an
-    # ssh that merely exists is not yet proof of a live forward; surviving a short
-    # settle is.
-    local deadline=$(( $(date +%s) + 30 ))
-    local pids
-    while [[ $(date +%s) -lt $deadline ]]; do
-        pids=$(pgrep -f "ExitOnForwardFailure=yes.*-R $port:127.0.0.1:$port" 2>/dev/null || true)
-        if [[ -n $pids ]]; then
-            sleep 5
-            if kill -0 $pids 2>/dev/null; then
-                return 0
-            fi
-        fi
-        sleep 0.5
-    done
-    return 1
-}
+if [[ $no_tunnel == true ]]; then
+    remove_zed_forward || exit 1
+else
+    tunneld add zed-remote-open --host "$remote_host" --reverse "$port" || exit 1
+    save_remote_host "$remote_host" || { warn "could not save remote host to $ZED_ENV_FILE"; exit 1; }
+fi
 
-step "loading agents"
+# Only retire the legacy tunnel once the new registration has succeeded.
+bootout "$tunnel_label" || { warn "could not unload $tunnel_label"; exit 1; }
+rm -f "$tunnel_plist" || exit 1
+
+step "loading listener"
 # Reload from scratch: bootout any previous instance, then bootstrap the plist.
-bootout "$listener_label"
+bootout "$listener_label" || exit 1
 if launchctl bootstrap "$domain" "$listener_plist" 2>/dev/null; then
     detail "bootstrapped $listener_label"
 else
     warn "could not bootstrap $listener_label; check $launchd_out"
+    exit 1
 fi
 
 if wait_for_port; then
@@ -299,28 +227,14 @@ else
     warn "not listening on 127.0.0.1:$port yet -- check $listener_log"
 fi
 
-if [[ $no_tunnel == false ]]; then
-    bootout "$tunnel_label"
-    if launchctl bootstrap "$domain" "$tunnel_plist" 2>/dev/null; then
-        detail "bootstrapped $tunnel_label"
-    else
-        warn "could not bootstrap $tunnel_label; check $launchd_out"
-    fi
-    if wait_for_tunnel; then
-        detail "tunnel to '$remote_host' up"
-    else
-        warn "no tunnel to '$remote_host' yet -- check $tunnel_log"
-    fi
-fi
-
 echo
 echo "Installed."
-echo "  agents : $listener_label$([[ $no_tunnel == false ]] && echo ", $tunnel_label")"
+echo "  agent  : $listener_label"
 echo "  logs   : $ZED_LISTENER_LOG_DIR"
 echo "  port   : 127.0.0.1:$port"
 if [[ $no_tunnel == false ]]; then
     echo
-    echo "The tunnel agent now owns the -R $port:127.0.0.1:$port forward."
+    echo "Registered the reverse forward with tunneld. Check: tunneld status"
     echo "  Remove -R from the ssh_connections args in Zed settings.json, or the two"
     echo "  will compete for the same port on the dev box. Run check-zed-remote-open.sh"
     echo "  to confirm."

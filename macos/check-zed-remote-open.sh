@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 
 # Checks that every piece of the Zed remote-open path is in place on macOS: the
-# Zed CLI, the ssh_connections entry, both launchd agents, the loopback listener,
+# Zed CLI, the ssh_connections entry, the launchd agent, the loopback listener,
 # the reverse tunnel, the logs, and the placement inputs. Nothing here changes
 # state unless you pass --probe.
 #
@@ -21,10 +21,8 @@ port=$ZED_OPEN_PORT
 remote_host=""
 probe=false
 check_remote=false
-established_seconds=10
 
 listener_label="zed-remote-open.listener"
-tunnel_label="zed-remote-open.tunnel"
 settings_path="$HOME/.config/zed/settings.json"
 domain="gui/$(id -u)"
 
@@ -51,19 +49,6 @@ bad()  { failures=$((failures + 1)); printf '  [FAIL] %s\n' "$1"; [[ $# -ge 2 ]]
 warn() { warnings=$((warnings + 1)); printf '  [warn] %s\n' "$1"; [[ $# -ge 2 ]] && printf '         %s\n' "$2"; return 0; }
 
 forward="$port:127.0.0.1:$port"
-
-# Seconds since a process started. macOS ps has no etimes keyword, only etime,
-# formatted [[dd-]hh:]mm:ss; 10# keeps a leading zero from reading as octal.
-elapsed_seconds() {
-    local etime
-    etime=$(ps -o etime= -p "$1" 2>/dev/null | tr -d ' ')
-    [[ $etime =~ ^(([0-9]+)-)?(([0-9]+):)?([0-9]+):([0-9]+)$ ]] || return 1
-    echo $(( 10#${BASH_REMATCH[2]:-0} * 86400 + 10#${BASH_REMATCH[4]:-0} * 3600 \
-        + 10#${BASH_REMATCH[5]} * 60 + 10#${BASH_REMATCH[6]} ))
-}
-
-echo
-echo "zed-remote-open doctor (host '$remote_host', port $port)"
 
 # --- 1. Zed CLI -------------------------------------------------------------
 echo
@@ -93,7 +78,7 @@ else
         warn "host '$remote_host' not found in settings (text match)" "Zed needs an ssh_connections entry for it"
     fi
     if grep -qF "$forward" "$settings_path"; then
-        warn "settings still mention the -R $forward forward" "the tunnel agent owns it now; drop -R from the ssh_connections args"
+        warn "settings still mention the -R $forward forward" "tunneld owns it now; drop -R from the ssh_connections args"
     fi
 fi
 
@@ -112,12 +97,6 @@ check_agent() {
     fi
 }
 check_agent "$listener_label"
-if launchctl print "$domain/$tunnel_label" >/dev/null 2>&1; then
-    check_agent "$tunnel_label"
-else
-    warn "agent '$tunnel_label' not loaded" "without it the forward depends on a Zed project staying open"
-fi
-
 # --- 4. Listener ------------------------------------------------------------
 # lsof cannot see a launchd socket-activated listener without privileges -- the
 # fd belongs to launchd, not a running process, and the handler only exists for
@@ -144,47 +123,25 @@ else
 fi
 
 # --- 5. Tunnel --------------------------------------------------------------
-tunnel_loaded=false
-launchctl print "$domain/$tunnel_label" >/dev/null 2>&1 && tunnel_loaded=true
-tunnel_state="absent"   # absent | starting | bound
-if [[ $tunnel_loaded == true ]]; then
-    echo
-    echo "Tunnel"
-    # Every ssh holding the forward, whoever started it. Ours carries
-    # ExitOnForwardFailure; anything else is a Zed connection still configured
-    # with -R, and the two cannot both have the port.
-    all_pids=$(pgrep -f -- "-R $forward" 2>/dev/null || true)
-    ours=""
-    rivals=""
-    for pid in $all_pids; do
-        cmd=$(ps -o command= -p "$pid" 2>/dev/null || true)
-        [[ -n $cmd ]] || continue
-        if printf '%s' "$cmd" | grep -q 'ExitOnForwardFailure=yes'; then
-            # Surviving the settle window is the evidence, not mere existence.
-            elapsed=$(elapsed_seconds "$pid" || true)
-            if [[ -n $elapsed && $elapsed -ge $established_seconds ]]; then
-                ours="$ours $pid"
-            elif [[ -z $ours ]]; then
-                tunnel_state="starting"
-            fi
-        else
-            rivals="$rivals $pid"
-        fi
-    done
-    ours=${ours# }
-    rivals=${rivals# }
-
-    if [[ -n $ours ]]; then
-        tunnel_state="bound"
-        ok "ssh holding -R $forward" "pid ${ours%% *}"
-        [[ -n $rivals ]] && warn "a Zed connection also asks for this forward" "pid $rivals -- it lost the race and runs without one"
-    elif [[ -n $rivals ]]; then
-        bad "the tunnel cannot bind the forward" "pid $rivals started while -R was still in Zed's args and most likely still holds it; reconnect those projects"
-    elif [[ $tunnel_state == starting ]]; then
-        warn "tunnel ssh just started" "too young to tell whether the forward took; re-run in a few seconds"
+echo
+echo "Tunnel"
+tunnel_state=absent
+if ! command -v tunneld >/dev/null 2>&1; then
+    warn "tunneld not installed" "expected only for manually managed forwarding"
+elif ! status=$(tunneld status); then
+    bad "cannot read tunneld status"
+elif row=$(printf '%s\n' "$status" | awk '$1 == "zed-remote-open" { print; found=1 } END { exit !found }'); then
+    read -r name host local_port arrow remote_port connection result <<<"$row"
+    if [[ $host != "$remote_host" || $local_port != "$port" || $arrow != "<-" || $remote_port != "$port" ]]; then
+        bad "unexpected zed-remote-open mapping" "$row"
+    elif [[ $connection == connected && $result == listening ]]; then
+        tunnel_state=bound
+        ok "tunneld reverse forward" "$row"
     else
-        bad "no ssh holding -R $forward" "the supervisor retries with backoff; check $ZED_LISTENER_LOG_DIR/zed-tunnel.log"
+        bad "reverse forward not ready" "$row; run tunneld logs $remote_host"
     fi
+else
+    warn "no zed-remote-open registration" "expected only for manually managed forwarding"
 fi
 
 # --- 6. Placement inputs ----------------------------------------------------
@@ -221,7 +178,6 @@ show_log() {
     fi
 }
 show_log "listener log" "$ZED_LISTENER_LOG_DIR/zed-listener.log"
-[[ $tunnel_loaded == true ]] && show_log "tunnel log" "$ZED_LISTENER_LOG_DIR/zed-tunnel.log"
 
 # --- 8. Unattended ssh ------------------------------------------------------
 # A launchd agent depends on the GUI session's SSH_AUTH_SOCK and cannot answer a
@@ -261,18 +217,9 @@ if [[ $check_remote == true ]]; then
         result=$(ssh -o BatchMode=yes -o ConnectTimeout=10 "$remote_host" "$remote_probe" 2>&1 || true)
         printf '%s' "$result" | grep -q SENDER_OK && ok "zed sender on remote PATH" || warn "no zed sender on remote PATH"
         if printf '%s' "$result" | grep -q TUNNEL_OK; then
-            # Something listens there, which is not the same as it reaching here. A
-            # session abandoned when this machine slept holds the port open and
-            # accepts connections while the bytes go nowhere.
-            if [[ $tunnel_state == bound || $tunnel_loaded == false ]]; then
-                ok "remote sshd is forwarding 127.0.0.1:$port"
-            elif [[ $tunnel_state == starting ]]; then
-                warn "cannot tell whose forward holds 127.0.0.1:$port" "the tunnel ssh is too young; re-run in a few seconds"
-            else
-                bad "a stale forward holds 127.0.0.1:$port" "it accepts connections and drops them, so 'zed .' looks like it worked; see the README"
-            fi
-        elif [[ $tunnel_loaded == true ]]; then
-            bad "remote is not listening on 127.0.0.1:$port" "'$tunnel_label' should keep it bound"
+            ok "remote listener on 127.0.0.1:$port" "a listener alone does not prove delivery"
+        elif [[ $tunnel_state == bound ]]; then
+            bad "remote is not listening on 127.0.0.1:$port" "run tunneld logs $remote_host"
         else
             warn "remote is not listening on 127.0.0.1:$port" "expected unless a Zed remote session is connected"
         fi
