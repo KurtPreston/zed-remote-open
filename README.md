@@ -332,8 +332,10 @@ cd macos
 ./install-zed-listener.sh --remote-host devbox
 ```
 
-This resolves the Zed CLI and `ssh`, writes two launchd agents into
-`~/Library/LaunchAgents`, and loads them. `--remote-host` names your dev box.
+Install [tunneld](https://github.com/KurtPreston/tunneld) first for managed
+forwarding. The installer loads the local listener, registers
+`tunneld add zed-remote-open --host devbox --reverse 7682` and retires the old
+tunnel agent. `--remote-host` names your dev box.
 There is no default: it has to be the same alias Zed and `ZED_SSH_HOST` use. The
 installer saves it as `REMOTE_HOST` in
 `~/Library/Application Support/zed-listener/.env`, so a re-install or the check
@@ -346,29 +348,13 @@ Re-running is idempotent. To remove everything:
 ./install-zed-listener.sh --uninstall
 ```
 
-Useful switches: `--port`, `--remote-host`, `--zed-bin`, `--ssh-bin`,
-`--no-tunnel`, `--no-start`, `--uninstall`.
+Use `--port` or `--zed-bin` to override the defaults. For a different host or
+port, run `tunneld remove zed-remote-open` before reinstalling. `--no-tunnel`
+removes that registration for manual forwarding. `--no-start` only stages the
+listener; rerun without it to register and start. Keep this checkout in place:
+the listener runs directly from it.
 
-The scripts run from this checkout rather than being copied, like the dev-box
-sender, so a `git pull` here updates the install — leave the checkout where it is.
-Only the Zed CLI and `ssh` paths are resolved at install time and baked into the
-agents, because a launchd agent starts with a minimal PATH. The CLI is used from
-inside its `.app` bundle and never copied out: it finds its own app by walking up
-from its executable, so a copy elsewhere launches nothing.
-
-| Agent | Runs | Does |
-| --- | --- | --- |
-| `zed-remote-open.listener` | `zed-remote-open-listener` | serves `127.0.0.1:7682` and hands each URL to the local Zed |
-| `zed-remote-open.tunnel` | `zed-remote-open-tunnel` | keeps `ssh -N -R 7682:127.0.0.1:7682 <remote-host>` up |
-
-Each agent runs its script directly, not through `/bin/bash`, because System
-Settings › General › Login Items lists a background agent by the name of the
-program it runs. The scripts are named after their agents so the two entries
-read `zed-remote-open-listener` and `zed-remote-open-tunnel`, not "bash" twice.
-An install from before the rename still points at the old script names, so
-re-run the installer after pulling.
-
-### Two launchd agents, not two loops
+### Local listener and shared SSH connection
 
 The listener is socket-activated. Its plist carries `inetdCompatibility` with
 `Wait: false` and a `Sockets` entry, so **launchd** binds `127.0.0.1:7682` and
@@ -381,22 +367,11 @@ stop the service" is structural here, not a `try`/`catch`. The `launchd.plist(5)
 manual calls `inetdCompatibility` legacy, but its replacement,
 `launch_activate_socket(3)`, is a C API no shell can reach.
 
-The tunnel is a plain `RunAtLoad` + `KeepAlive` agent whose own loop supervises
-one `ssh -N -R`, with the same backoff, stale-forward reporting, and automatic
-cleanup as the Windows one. It owns the forward for the same reason: so it
-survives projects opening and
-closing, and stays up with no project open at all. Its shutdown is signal-driven
-— the backoff sleep is interruptible so a `launchctl bootout` does not wait out
-the delay, and a trap kills the ssh child so the forward never outlives the
-supervisor and strands the port on the dev box.
-
-Everything in [Why a separate tunnel task](#why-a-separate-tunnel-task) and
-[Stale forwards after the workstation sleeps](#stale-forwards-after-the-workstation-sleeps)
-applies unchanged; `check-zed-remote-open.sh --check-remote` names the stale
-condition, as its PowerShell sibling does. Unlike Windows OpenSSH, macOS `ssh`
-*can* multiplex, so pinning `ControlPath` and `ControlPersist` on the host would
-also work — but a dedicated tunnel agent is simpler to supervise and does not
-depend on Zed making any connection at all, so this uses one anyway.
+The reverse forward shares one persistent SSH connection per alias with
+other tunneld registrations. It stays up when Zed is closed. If the remote
+port is busy, tunneld retries without killing SSH sessions. Remove competing
+`-R` options from Zed settings and check `tunneld status`. Uninstall removes
+only the `zed-remote-open` registration, not the host service's other forwards.
 
 ### Check
 
@@ -404,7 +379,7 @@ depend on Zed making any connection at all, so this uses one anyway.
 ./check-zed-remote-open.sh
 ```
 
-Verifies the Zed CLI, the `ssh_connections` entry, both agents, the loopback
+Verifies the Zed CLI, the `ssh_connections` entry, the listener agent, the loopback
 binding, the tunnel, the logs, and the placement inputs. Add `--probe` to push a
 real URL through the listener, or `--check-remote` for a read-only SSH check of
 the dev box. It also confirms `ssh -o BatchMode=yes <host> true` works, because a
@@ -415,7 +390,7 @@ passphrase prompt — key auth has to already be non-interactive.
 
 ```
 ~/Library/Logs/zed-listener/zed-listener.log
-~/Library/Logs/zed-listener/zed-tunnel.log
+tunneld logs devbox
 ```
 
 ### Keeping projects in one window
@@ -457,7 +432,7 @@ state-file fallback is there for any setup where that grant is withheld.
 The same as [Zed configuration](#zed-configuration) for Windows: the
 workstation's `~/.config/zed/settings.json` needs the host alias in
 `ssh_connections`, and must **not** carry the `-R 7682:127.0.0.1:7682` forward in
-`args`, because the `zed-remote-open.tunnel` agent owns it and the two would race
+`args`, because tunneld owns it and the two would race
 for the same remote port.
 
 ## Upstream
